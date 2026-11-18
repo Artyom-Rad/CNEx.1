@@ -157,6 +157,15 @@ def _fmt(ts):
 
 
 def _text(b: bytes) -> str:
+    if not b:
+        return ""
+    sample = b[:1024]
+    # Binary if it contains NUL bytes, or many non-printable control characters
+    non_text = sum(1 for x in sample if x < 9 or (13 < x < 32))
+    if b"\x00" in sample or non_text / len(sample) > 0.05:
+        hex_preview = " ".join(f"{x:02x}" for x in b[:64])
+        return (f"[Binary content, {len(b)} bytes stored - not displayed as text]\n"
+                f"First 64 bytes (hex): {hex_preview}")
     return b.decode("utf-8", errors="replace")
 
 

@@ -11,7 +11,7 @@ import os
 import pandas as pd
 import time
 
-FALLBACK_MODEL = "gemini-2.5-flash-lite"
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 try:
     from dotenv import load_dotenv
