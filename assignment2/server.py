@@ -1,34 +1,21 @@
 # server.py
 """
-EX2 - Application-layer lab: JSON-over-TCP server (student skeleton)
+EX2 - JSON-over-TCP server.
 
 Run:
     python server.py --host 127.0.0.1 --port 5555 --cache-size 128
 
-The server accepts TCP connections, reads application-layer messages
-(the skeleton suggests ONE JSON object per line, terminated by "\\n"),
-and answers each one with a single JSON response. Two request types must
-be supported: mode="calc" and mode="gpt" (see your protocol.md).
+Each client gets its own thread and may send many requests over one
+connection. Two request types are supported: mode="calc" and mode="gpt".
+The message format is specified in protocol.md.
 
-What is GIVEN (you may keep, change or rewrite it - just keep the requirements):
-    LRUCache        - small LRU cache based on OrderedDict (server-side cache).
-    safe_eval_expr  - safe ARITHMETIC evaluation using the `ast` module. No eval()!
-    call_gpt        - stub that answers without any API key.
-    handle_request  - validates a parsed request dict and dispatches to calc / gpt.
-    send_json       - serialises a response dict and writes it to the socket.
-    serve           - accept loop, one thread per client connection.
-
-What YOU must complete (search the file for "TODO"):
-    TODO 1  recv_line()      framing: read ONE complete message from the byte stream.
-    TODO 2  handle_client()  persistent connection + error handling.
-    TODO 3  _eval_node()     comparisons (< <= == != > >=) and and / or / not.
-    TODO 4  safe_eval_expr() decide how a boolean result is returned (document it!).
-    TODO 5  (optional) call_gpt() - talk to a real model. Key goes in .env, NEVER in git/ZIP.
-
-Enabling real GPT calls (optional):
-    1. pip install -r requirements.txt
-    2. copy .example.env to .env and put your key there
-    3. implement the real call inside call_gpt()
+From the skeleton : LRUCache, arithmetic evaluation, call_gpt stub, command line.
+Completed by us   : comparisons and and/or/not, boolean results, limits on
+                    expensive expressions, handle_client (persistent connection
+                    and error handling).
+Changed by us     : handle_request (stricter validation, cache key without
+                    `options`), serve (Ctrl+C on Windows), framing moved to
+                    protocol.py.
 """
 import argparse
 import ast
@@ -37,12 +24,20 @@ import json
 import math
 import operator
 import socket
+import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Union
+
+from protocol import (MessageTooLongError, make_error, open_listening_socket,
+                      parse_message, recv_line, send_json)
+
+MAX_EXPRESSION_LENGTH = 1000
+MAX_POWER_RESULT_BITS = 10_000
+
 
 # ======================================================================
-# LRU cache (GIVEN)
+# LRU cache (from the skeleton)
 # ======================================================================
 class LRUCache:
     """
@@ -51,9 +46,6 @@ class LRUCache:
     * get() moves the key to the "most recently used" end.
     * set() inserts/updates and evicts the LEAST recently used entry
       (the one at the front) when capacity is exceeded.
-
-    You will need a cache in proxy.py as well. You may reuse this class, but
-    think carefully about what the KEY should be there (see proxy.py).
     """
 
     def __init__(self, capacity: int = 128):
@@ -80,11 +72,29 @@ class LRUCache:
 
 
 # ======================================================================
-# Safe expression evaluation (GIVEN for arithmetic, TODO for booleans)
+# Safe expression evaluation
 # ======================================================================
 # We never call eval(). The expression is parsed into an AST and only the
 # node types / operators / functions listed below are allowed. Anything
 # else raises ValueError, which handle_request turns into an error response.
+
+def _safe_power(base: Any, exponent: Any) -> Any:
+    """
+    Like operator.pow, but refuses results that are huge or not real.
+
+    Python integers have no size limit, so 9**9**9 would keep the CPU busy for
+    a very long time. The size of the result is estimated BEFORE computing it.
+    """
+    if isinstance(base, int) and isinstance(exponent, int) and exponent > 0:
+        estimated_bits = base.bit_length() * exponent
+        if estimated_bits > MAX_POWER_RESULT_BITS:
+            raise ValueError("power result is too large")
+
+    result = operator.pow(base, exponent)
+    if isinstance(result, complex):  # e.g. (-1) ** 0.5
+        raise ValueError("result is not a real number")
+    return result
+
 
 _ALLOWED_FUNCS = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan, "sqrt": math.sqrt,
@@ -92,246 +102,252 @@ _ALLOWED_FUNCS = {
 }
 _ALLOWED_CONSTS = {"pi": math.pi, "e": math.e}
 
-# Arithmetic operators: binary (BinOp) and unary (UnaryOp).
+# Binary (BinOp) and unary (UnaryOp) operators. `not x` is a UnaryOp too.
 _ALLOWED_OPS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
     ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
-    ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos,
-    # TODO 3: `not x` is ast.UnaryOp(op=ast.Not(), operand=x). Where does it belong?
+    ast.Pow: _safe_power, ast.USub: operator.neg, ast.UAdd: operator.pos,
+    ast.Not: operator.not_,
 }
 
-# TODO 3: comparison operators. The AST classes are ast.Lt, ast.LtE, ast.Eq,
-# ast.NotEq, ast.Gt, ast.GtE and the matching functions live in `operator`
-# (operator.lt, operator.le, ...). Fill this dict in.
-_ALLOWED_CMP_OPS: Dict[type, Any] = {
-    # ast.Lt: operator.lt,
+_ALLOWED_CMP_OPS = {
+    ast.Lt: operator.lt, ast.LtE: operator.le,
+    ast.Eq: operator.eq, ast.NotEq: operator.ne,
+    ast.Gt: operator.gt, ast.GtE: operator.ge,
 }
+
+
+def _eval_comparison(node: ast.Compare) -> bool:
+    """
+    Evaluate `a < b` and chains such as `a < b < c`.
+
+    Python parses a chain into ONE Compare node: left=a, ops=[<, <],
+    comparators=[b, c]. It is true only if every neighbouring pair is true.
+    """
+    left_value = _eval_node(node.left)
+    for comparison_op, right_node in zip(node.ops, node.comparators):
+        if type(comparison_op) not in _ALLOWED_CMP_OPS:  # `in`, `is`, ...
+            raise ValueError("illegal comparison operator")
+        right_value = _eval_node(right_node)
+        if not _ALLOWED_CMP_OPS[type(comparison_op)](left_value, right_value):
+            return False
+        left_value = right_value  # the right side is the left side of the next pair
+    return True
 
 
 def _eval_node(node: ast.AST) -> Any:
     """Recursively evaluate a restricted AST node."""
-    # --- numbers --------------------------------------------------------
+    # Numbers. bool is a subclass of int, so True / False are accepted as well.
     if isinstance(node, ast.Constant):
         if isinstance(node.value, (int, float)):
             return node.value
-        # Note: bool is a subclass of int, so `True` / `False` literals pass the
-        # check above. Decide whether you want that and document it.
         raise ValueError("illegal constant type")
 
-    # --- named constants (pi, e) ---------------------------------------
+    # Named constants (pi, e)
     if isinstance(node, ast.Name):
         if node.id in _ALLOWED_CONSTS:
             return _ALLOWED_CONSTS[node.id]
         raise ValueError(f"unknown symbol {node.id!r}")
 
-    # --- unary / binary arithmetic -------------------------------------
+    # Unary operators (-x, +x, not x) and binary arithmetic
     if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_OPS:
         return _ALLOWED_OPS[type(node.op)](_eval_node(node.operand))
 
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_OPS:
         return _ALLOWED_OPS[type(node.op)](_eval_node(node.left), _eval_node(node.right))
 
-    # --- function calls -------------------------------------------------
+    # Function calls
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCS:
             raise ValueError("illegal function call")
-        args = [_eval_node(a) for a in node.args]
+        if node.keywords:
+            raise ValueError("named arguments are not supported")
+        args = [_eval_node(arg) for arg in node.args]
         return _ALLOWED_FUNCS[node.func.id](*args)
 
-    # --- TODO 3: comparisons --------------------------------------------
-    # `1 < 2` is parsed into ast.Compare(left=1, ops=[Lt()], comparators=[2]).
-    # Python allows CHAINED comparisons: `1 < 2 < 3` is ONE Compare node with
-    # ops=[Lt(), Lt()] and comparators=[2, 3], meaning (1 < 2) and (2 < 3).
-    # Use _ALLOWED_CMP_OPS. Reject operators that are not in the dict.
     if isinstance(node, ast.Compare):
-        raise NotImplementedError("TODO 3: comparisons are not supported yet")
+        return _eval_comparison(node)
 
-    # --- TODO 3: and / or -----------------------------------------------
-    # `a and b and c` is ONE ast.BoolOp(op=ast.And(), values=[a, b, c]).
-    # `a or b` is ast.BoolOp(op=ast.Or(), values=[a, b]).
-    # Decide (and document in protocol.md) whether you short-circuit like
-    # Python does, and what `1 and 2` should evaluate to.
+    # `a and b and c` is ONE BoolOp with three values. all() / any() stop at the
+    # first value that decides the result (short-circuit, like Python) and always
+    # return a real boolean, so `1 and 2` is True and not 2.
     if isinstance(node, ast.BoolOp):
-        raise NotImplementedError("TODO 3: and / or are not supported yet")
+        operand_values = (_eval_node(value) for value in node.values)
+        return all(operand_values) if isinstance(node.op, ast.And) else any(operand_values)
 
     raise ValueError("illegal expression")
 
 
-def safe_eval_expr(expr: str):
+def safe_eval_expr(expr: str) -> Union[bool, float]:
     """
     Parse `expr` and evaluate it safely (no eval()).
 
-    Raises SyntaxError (cannot parse) or ValueError (parsed, but not allowed)
-    - both are turned into an error response by handle_request().
-
-    TODO 4: the code below forces every result to float, so
-    `1 < 2` would come back as 1.0. Decide how a boolean result travels in
-    your protocol (JSON true/false? 1/0? a string?) and make sure calc
-    results of BOTH kinds are returned consistently. Document the choice.
-
-    Edge cases worth a thought (the spec cannot list them all): very long
-    expressions, `9**9**9`, division by zero, sqrt(-1), empty string ...
+    A logical expression returns a bool (JSON true / false) and an arithmetic
+    expression returns a float (JSON number), so the two are never confused.
+    Every failure is raised as one of the exceptions in EVALUATION_ERRORS.
     """
-    tree = ast.parse(expr, mode="eval")
-    return float(_eval_node(tree.body))
+    if len(expr) > MAX_EXPRESSION_LENGTH:
+        raise ValueError(f"expression is longer than {MAX_EXPRESSION_LENGTH} characters")
+
+    # strip(): a leading space would be reported as an indentation error.
+    tree = ast.parse(expr.strip(), mode="eval")
+    result = _eval_node(tree.body)
+    if isinstance(result, bool):
+        return result
+
+    number = float(result)
+    if not math.isfinite(number):  # JSON has no way to write infinity or NaN
+        raise ValueError("result is not a finite number")
+    return number
+
+
+# Everything a bad expression can raise: syntax, disallowed or invalid values,
+# 1/0, overflow, wrong argument count, and extremely deep nesting.
+EVALUATION_ERRORS = (SyntaxError, ValueError, ZeroDivisionError, OverflowError,
+                     TypeError, RecursionError, MemoryError)
 
 
 # ======================================================================
-# GPT component (GIVEN stub, optional real implementation)
+# GPT component (stub from the skeleton)
 # ======================================================================
 def call_gpt(prompt: str) -> str:
     """
-    Default fallback so the whole system runs WITHOUT an API key.
+    Fallback answer, so the whole system runs without an API key.
 
-    TODO 5 (optional): replace the body with a real call to a model of your
-    choice. Load the key from .env (python-dotenv) - never hard-code it and
-    never put .env in the ZIP. Keep the stub as a fallback when no key is set,
-    and never send personal data to an external service.
+    The request still travels through our protocol exactly as it would with a
+    real model; only the body of this function would have to change.
     """
     return f"[GPT-STUB] Received a prompt of {len(prompt)} characters."
 
 
 # ======================================================================
-# Request handling (GIVEN - adjust if you change the protocol)
+# Request handling - no sockets here, which makes it easy to test
 # ======================================================================
-def make_error(message: str) -> Dict[str, Any]:
-    """Build an error response. Keep the shape consistent with protocol.md."""
-    return {"ok": False, "error": message}
+def _build_success(result: Any, from_cache: bool, started: float) -> Dict[str, Any]:
+    """Build a success response. `started` is the time.perf_counter() at arrival."""
+    took_ms = int((time.perf_counter() - started) * 1000)
+    return {"ok": True, "result": result, "meta": {"from_cache": from_cache, "took_ms": took_ms}}
 
 
-def handle_request(msg: Dict[str, Any], cache: LRUCache) -> Dict[str, Any]:
-    """
-    Take ONE parsed request dict and return ONE response dict.
-    Pure application logic: no sockets here, which makes it easy to test.
-    """
+def handle_request(msg: Any, cache: LRUCache) -> Dict[str, Any]:
+    """Validate ONE parsed request, run it, and return ONE response dict."""
+    started = time.perf_counter()
+
     if not isinstance(msg, dict):
         return make_error("Bad request: expected a JSON object")
 
     mode = msg.get("mode")
-    data = msg.get("data") or {}
-    options = msg.get("options") or {}
-    use_cache = bool(options.get("cache", True))
+    if mode not in ("calc", "gpt"):
+        return make_error(f"Bad request: unknown mode {mode!r}")
 
-    started = time.time()
-    # Note: this key includes `options` as well. Is that the right choice?
-    # (You will face the same question in proxy.py - document your answer.)
-    cache_key = json.dumps(msg, sort_keys=True)
+    data = msg.get("data")
+    if not isinstance(data, dict):
+        return make_error("Bad request: 'data' is required (object)")
 
+    options = msg.get("options", {})
+    if not isinstance(options, dict):
+        return make_error("Bad request: 'options' must be an object")
+    use_cache = options.get("cache", True)
+    if not isinstance(use_cache, bool):
+        return make_error("Bad request: 'options.cache' must be true or false")
+
+    # calc reads data.expr, gpt reads data.prompt
+    input_field = "expr" if mode == "calc" else "prompt"
+    input_text = data.get(input_field)
+    if not isinstance(input_text, str) or not input_text.strip():
+        return make_error(f"Bad request: '{input_field}' is required (non-empty string)")
+
+    # `options` is not part of the key: it says HOW to answer, not WHAT is asked.
+    cache_key = json.dumps([mode, input_text])
     if use_cache:
-        hit = cache.get(cache_key)
-        if hit is not None:
-            took = int((time.time() - started) * 1000)
-            return {"ok": True, "result": hit, "meta": {"from_cache": True, "took_ms": took}}
+        cached_result = cache.get(cache_key)
+        if cached_result is not None:  # a cached False is still a hit
+            return _build_success(cached_result, from_cache=True, started=started)
 
-    try:
-        if mode == "calc":
-            expr = data.get("expr")
-            if not expr or not isinstance(expr, str):
-                return make_error("Bad request: 'expr' is required (string)")
-            result = safe_eval_expr(expr)
-        elif mode == "gpt":
-            prompt = data.get("prompt")
-            if not prompt or not isinstance(prompt, str):
-                return make_error("Bad request: 'prompt' is required (string)")
-            result = call_gpt(prompt)
-        else:
-            return make_error(f"Bad request: unknown mode {mode!r}")
-    except NotImplementedError as e:
-        return make_error(f"Not implemented: {e}")
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, TypeError) as e:
-        return make_error(f"Bad expression: {e}")
+    if mode == "calc":
+        try:
+            result = safe_eval_expr(input_text)
+        except EVALUATION_ERRORS as error:
+            reason = str(error) or type(error).__name__
+            return make_error(f"Bad expression: {reason}")
+    else:
+        result = call_gpt(input_text)
 
-    took = int((time.time() - started) * 1000)
     if use_cache:
         cache.set(cache_key, result)
-    return {"ok": True, "result": result, "meta": {"from_cache": False, "took_ms": took}}
+    return _build_success(result, from_cache=False, started=started)
 
 
 # ======================================================================
-# Framing (TODO 1) and per-connection loop (TODO 2)
+# Per-connection loop
 # ======================================================================
-def send_json(conn: socket.socket, obj: Dict[str, Any]) -> None:
-    """
-    Serialise `obj` and write it as ONE message.
-    The skeleton frames messages with a trailing "\\n" (json.dumps never emits a
-    raw newline, so the delimiter cannot appear inside a message). If you choose a
-    different framing (e.g. a length prefix) change send_json() AND recv_line()
-    consistently in server.py, client.py and proxy.py.
-    """
-    conn.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+def _answer_line(line: bytes, cache: LRUCache) -> Dict[str, Any]:
+    """Turn one received line into exactly one response, whatever it contains."""
+    try:
+        request = parse_message(line)
+    except ValueError as error:
+        return make_error(f"Malformed JSON: {error}")
 
-
-def recv_line(conn: socket.socket, buf: bytes) -> Tuple[Optional[bytes], bytes]:
-    """
-    Framing helper. Return (line, leftover):
-        line     - ONE complete message WITHOUT the trailing b"\\n",
-                   or None if the peer closed the connection before a full
-                   message arrived.
-        leftover - bytes already received that belong to the NEXT message(s).
-                   The caller must pass them back in as `buf` on the next call.
-
-    Why: TCP is a byte stream. One recv() may return half a message, exactly
-    one message, or one-and-a-half messages (try sending two requests quickly
-    and look at the capture). Never assume one send() == one recv().
-
-    TODO 1: implement.
-        * loop: if buf already contains b"\\n" -> split and return
-        * otherwise recv() more; b"" means the peer closed the connection
-        * think: what should happen when the peer closes while buf is NOT
-          empty (disconnect in the middle of a message)?
-    """
-    raise NotImplementedError("TODO 1: implement framing in recv_line()")
+    try:
+        return handle_request(request, cache)
+    except Exception as error:  # a bug must not leave the client without an answer
+        print(f"[server] ! internal error: {error!r}")
+        return make_error("Internal server error")
 
 
 def handle_client(conn: socket.socket, addr, cache: LRUCache) -> None:
     """
-    Serve ONE client for the whole lifetime of its connection.
+    Serve ONE client until it disconnects: many requests, one response each.
 
-    TODO 2: make this loop persistent and robust. Requirements:
-        * keep serving requests on the same socket until the client
-          disconnects (recv_line returns None) - do NOT close after one request
-        * malformed JSON  -> send a well-formed error response
-                             (decide: keep the connection open or close it?)
-        * unknown mode / bad expression -> handle_request() already returns an
-                             error dict, just send it
-        * disconnect in the middle of a message / socket errors -> never crash
-                             the thread, log something useful, clean up
-        * every request that reaches the server gets EXACTLY one response
+    After malformed JSON the connection stays open, because the "\\n" still
+    tells us where the next message starts. After a message that is too long we
+    do not know that, so the connection is closed.
     """
     print(f"[server] + connection from {addr}")
     buf = b""
     with conn:
-        while True:
-            line, buf = recv_line(conn, buf)
-            if line is None:
-                break  # client closed the connection
-
-            # TODO 2: json.loads() raises json.JSONDecodeError / UnicodeDecodeError
-            # on bad input. Catch it and reply with make_error(...).
-            msg = json.loads(line.decode("utf-8"))
-
-            resp = handle_request(msg, cache)
-            send_json(conn, resp)
+        try:
+            while True:
+                line, buf = recv_line(conn, buf)
+                if line is None:
+                    if buf:
+                        print(f"[server] ! {addr} disconnected in the middle of a message "
+                              f"({len(buf)} bytes dropped)")
+                    break
+                response = _answer_line(line, cache)
+                send_json(conn, response)
+                print(f"[server]   {addr} answered: ok={response['ok']}")
+        except MessageTooLongError as error:
+            print(f"[server] ! {addr}: {error}")
+            _try_send_error(conn, f"Bad request: {error}")
+        except OSError as error:  # reset by peer, broken pipe, ...
+            print(f"[server] ! connection error with {addr}: {error}")
     print(f"[server] - connection from {addr} closed")
 
 
+def _try_send_error(conn: socket.socket, message: str) -> None:
+    """Send a last error before closing; the client may already be gone."""
+    try:
+        send_json(conn, make_error(message))
+    except OSError:
+        pass
+
+
 # ======================================================================
-# Accept loop (GIVEN)
+# Accept loop
 # ======================================================================
 def serve(host: str, port: int, cache_size: int) -> None:
     cache = LRUCache(cache_size)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((host, port))
-        srv.listen(16)
+    with open_listening_socket(host, port) as listener:
         print(f"[server] listening on {host}:{port} (cache size={cache_size})")
         try:
             while True:
-                conn, addr = srv.accept()
+                try:
+                    conn, addr = listener.accept()
+                except socket.timeout:
+                    continue  # nobody connected; see open_listening_socket()
                 threading.Thread(target=handle_client, args=(conn, addr, cache), daemon=True).start()
         except KeyboardInterrupt:
-            # Scenario 3 in the assignment asks you to shut the server down
-            # while the proxy keeps running - Ctrl+C here is enough.
             print("\n[server] shutting down")
 
 
@@ -341,7 +357,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=5555)
     ap.add_argument("--cache-size", type=int, default=128)
     args = ap.parse_args()
-    serve(args.host, args.port, args.cache_size)
+    try:
+        serve(args.host, args.port, args.cache_size)
+    except OSError as error:
+        sys.exit(f"Could not listen on {args.host}:{args.port}: {error}")
 
 
 if __name__ == "__main__":

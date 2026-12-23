@@ -1,6 +1,6 @@
 # proxy.py
 """
-EX2 - Caching proxy (student skeleton)
+EX2 - Caching proxy.
 
         client  <--TCP-->  proxy  <--TCP-->  server
 
@@ -8,162 +8,214 @@ Run:
     python proxy.py --listen-port 5554 --server-port 5555 --cache-size 64
     python client.py --host 127.0.0.1 --port 5554 --mode calc --expr "sqrt(16)"
 
-The proxy speaks the SAME application protocol as the server (protocol.md),
-so the client cannot tell them apart. Note that simply copying bytes in
-both directions would not be enough: the proxy would then have no idea
-where one request ends and the next begins, so it could never answer from
-a cache. The proxy must therefore:
-    1. read ONE complete request from the client (framing),
-    2. look it up in its cache,
-    3. on a HIT  answer the client itself - the server is never contacted,
-    4. on a MISS forward the request to the server, store the answer, reply,
-    5. keep working (for cached requests!) when the server is down.
+The proxy speaks the same protocol as the server (protocol.md), so the client
+only changes the port. For every request the proxy looks in its cache first:
+    HIT   answer from the cache - the server is not contacted at all
+    MISS  forward to the server, store the answer, reply
+If the server is down, cached requests keep working and the others get an error.
 
-What is GIVEN:
-    argument parsing, the listening socket, one thread per client connection,
-    the overall shape of handle_client().
-
-What YOU must complete (search for "TODO"):
-    TODO 1  recv_line()          framing - same contract as in server.py
-    TODO 2  cache_key()          what makes two requests "the same request"?
-    TODO 3  ProxyCache           storage + eviction policy (LRU or another, explain it)
-    TODO 4  forward_to_server()  one request to the real server, one response back
-    TODO 5  handle_client()      hit / miss / server-down logic, many requests per connection
+From the skeleton : command line, one thread per client, overall structure.
+Completed by us   : cache_key, ProxyCache, forward_to_server, handle_client.
+Changed by us     : serve (Ctrl+C on Windows), framing moved to protocol.py.
 """
 import argparse
+import collections
 import json
 import socket
+import sys
 import threading
-from typing import Any, Dict, Optional, Tuple
+import time
+from typing import Any, Dict, Optional
+
+from protocol import (MessageTooLongError, make_error, open_listening_socket,
+                      parse_message, recv_line, send_json)
+
+# Together these are shorter than the client's timeout (30 s), so the client
+# gets a proper error from us before it gives up waiting.
+SERVER_CONNECT_TIMEOUT_SECONDS = 3.0
+SERVER_RESPONSE_TIMEOUT_SECONDS = 20.0
 
 
 # ======================================================================
-# Framing (TODO 1)
-# ======================================================================
-def recv_line(sock: socket.socket, buf: bytes) -> Tuple[Optional[bytes], bytes]:
-    """Same contract as server.recv_line(). TODO 1: implement."""
-    raise NotImplementedError("TODO 1: implement framing in recv_line()")
-
-
-def send_json(sock: socket.socket, obj: Dict[str, Any]) -> None:
-    sock.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-
-
-# ======================================================================
-# Cache (TODO 2, TODO 3)
+# Cache
 # ======================================================================
 def cache_key(request: Dict[str, Any]) -> str:
     """
     Return a string that identifies "the same request" for caching purposes.
 
-    TODO 2: decide and DOCUMENT in protocol.md. Questions to answer:
-        * Are `mode` + `data` enough? Do `options` belong in the key?
-        * JSON objects are unordered: {"a":1,"b":2} and {"b":2,"a":1} are the
-          same request. Does your key treat them the same? (hint: sort_keys)
-        * Is "1+2" the same request as "1 + 2"? Must it be?
-        * Should options.cache == false bypass the cache entirely (not even
-          stored)? Where is that decided - here or in handle_client()?
+    Only `mode` and `data` decide the answer. `options` says how to handle the
+    request, so it is not part of the key. sort_keys makes the order of the
+    JSON fields irrelevant. The text itself is not normalised: "1+2" and
+    "1 + 2" are different keys, which costs an extra miss but is never wrong.
     """
-    raise NotImplementedError("TODO 2: implement cache_key()")
+    return json.dumps({"mode": request.get("mode"), "data": request.get("data")}, sort_keys=True)
+
+
+def is_cache_allowed(request: Dict[str, Any]) -> bool:
+    """options.cache=false means: do not read from the cache and do not store."""
+    options = request.get("options", {})
+    # Invalid options are not cached either; the server will answer with an error.
+    return isinstance(options, dict) and options.get("cache", True) is True
 
 
 class ProxyCache:
     """
-    Stores responses keyed by cache_key().
+    Thread-safe LRU cache: cache_key() -> successful response.
 
-    TODO 3: implement. You may take the LRU idea from server.LRUCache or use a
-    different eviction policy, but you must be able to explain how it works
-    and why you chose it. Remember several client threads share this object.
-
-    The hit / miss counters are for YOU: print them (or expose them) so your
-    report can show the numbers next to the Wireshark capture.
+    The OrderedDict is kept in order of use, oldest first. Reading or storing an
+    entry moves it to the end, so when the cache is full the entry to evict is
+    always the first one. All operations are O(1).
     """
 
     def __init__(self, capacity: int):
         self.capacity = capacity
         self.hits = 0
         self.misses = 0
-        self._lock = threading.Lock()
-        # TODO 3: choose a data structure
+        self._lock = threading.Lock()  # all client threads share this object
+        self._responses: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
-        raise NotImplementedError("TODO 3: implement ProxyCache.get()")
+        with self._lock:
+            if key not in self._responses:
+                self.misses += 1
+                return None
+            self.hits += 1
+            self._responses.move_to_end(key)
+            return self._responses[key]
 
     def put(self, key: str, response: Dict[str, Any]) -> None:
-        raise NotImplementedError("TODO 3: implement ProxyCache.put()")
+        with self._lock:
+            self._responses[key] = response
+            self._responses.move_to_end(key)
+            if len(self._responses) > self.capacity:
+                self._responses.popitem(last=False)  # least recently used
 
 
 # ======================================================================
-# Upstream (TODO 4)
+# Upstream (proxy -> server)
 # ======================================================================
 def forward_to_server(server_host: str, server_port: int,
                       request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     Send ONE request to the real server and return its ONE response dict.
-    Return None if the server cannot be reached or disconnects before answering.
+    Return None if the server cannot be reached or does not answer properly.
 
-    TODO 4:
-        * The assignment lets you choose: open a fresh TCP connection to the
-          server for every forwarded request (simple), or keep one persistent
-          upstream connection per client (fewer handshakes - compare the two in
-          Wireshark!). Either way, document the choice.
-        * ConnectionRefusedError / socket.timeout / peer closed -> return None,
-          never let the exception kill the client thread.
+    We open a new TCP connection for every forwarded request. It costs a
+    handshake per miss, but there is no stale connection to repair after the
+    server restarts, and in Wireshark every SYN to the server port is one miss.
     """
-    raise NotImplementedError("TODO 4: implement forward_to_server()")
+    try:
+        with socket.create_connection((server_host, server_port),
+                                      timeout=SERVER_CONNECT_TIMEOUT_SECONDS) as server_sock:
+            server_sock.settimeout(SERVER_RESPONSE_TIMEOUT_SECONDS)
+            send_json(server_sock, request)
+            line, _ = recv_line(server_sock, b"")
+        if line is None:
+            print("[proxy] ! server disconnected before answering")
+            return None
+        response = parse_message(line)
+    except (OSError, ValueError) as error:  # refused, timeout, reset / invalid JSON
+        print(f"[proxy] ! no valid answer from the server: {error}")
+        return None
+    return response if isinstance(response, dict) else None
 
 
 # ======================================================================
-# Per-client loop (TODO 5)
+# Per-client loop
 # ======================================================================
+def _with_meta(response: Dict[str, Any], **extra_meta: Any) -> Dict[str, Any]:
+    """Return a copy of `response` with extra meta fields; the cached original is untouched."""
+    return {**response, "meta": {**response.get("meta", {}), **extra_meta}}
+
+
+def answer_request(request: Any, cache: ProxyCache,
+                   server_host: str, server_port: int) -> Dict[str, Any]:
+    """Decide between HIT / MISS / BYPASS / server down and return ONE response."""
+    started = time.perf_counter()
+    if not isinstance(request, dict):
+        return make_error("Bad request: expected a JSON object")
+
+    key = cache_key(request)
+    use_cache = is_cache_allowed(request)
+
+    if use_cache:
+        cached_response = cache.get(key)
+        if cached_response is not None:
+            print(f"[proxy]   HIT    {key}")
+            took_ms = int((time.perf_counter() - started) * 1000)
+            return _with_meta(cached_response, from_cache=True, took_ms=took_ms, proxy_cache="hit")
+
+    cache_status = "miss" if use_cache else "bypass"
+    print(f"[proxy]   {cache_status.upper():<6} {key}")
+
+    response = forward_to_server(server_host, server_port, request)
+    if response is None:
+        return make_error("Server unavailable: the request is not in the proxy cache "
+                          "and the server did not answer")
+
+    # Errors are passed on but never stored: the next attempt might succeed.
+    if response.get("ok") is not True:
+        return response
+    if use_cache:
+        cache.put(key, response)
+    return _with_meta(response, proxy_cache=cache_status)
+
+
 def handle_client(conn: socket.socket, addr, cache: ProxyCache,
                   server_host: str, server_port: int) -> None:
     """
-    Serve ONE client connection: many requests, one response each.
+    Serve ONE client until it disconnects: many requests, one response each.
 
-    TODO 5: for every complete line received from the client:
-        a. parse it as JSON. If it is not valid JSON, decide: answer with an
-           error yourself, or forward it and let the server decide? (document)
-        b. key = cache_key(req)   -> HIT:  send the stored response and `continue`
-                                            (the server is not contacted at all -
-                                            this is what scenario 2 must show)
-        c. MISS: resp = forward_to_server(...)
-             - None (server down)  -> send a well-formed error response to the
-                                      client (scenario 3) - do not hang, do not crash
-             - otherwise           -> store it (should ok=false responses be
-                                      cached?), then send it to the client
-        d. Think about what the client should SEE: the stored response says
-           "from_cache": false from the server's point of view. Should the
-           proxy mark its own hits (e.g. an extra meta field)? That makes your
-           Wireshark explanation much easier.
+    Malformed JSON is answered here. The server could only reject it as well,
+    so forwarding it would be a wasted connection.
     """
     print(f"[proxy] + connection from {addr}")
     buf = b""
     with conn:
-        while True:
-            line, buf = recv_line(conn, buf)
-            if line is None:
-                break
-
-            # TODO 5: parse, cache lookup, forward on miss, answer the client.
-            raise NotImplementedError("TODO 5: implement the proxy logic")
+        try:
+            while True:
+                line, buf = recv_line(conn, buf)
+                if line is None:
+                    if buf:
+                        print(f"[proxy] ! {addr} disconnected in the middle of a message "
+                              f"({len(buf)} bytes dropped)")
+                    break
+                try:
+                    request = parse_message(line)
+                except ValueError as error:
+                    send_json(conn, make_error(f"Malformed JSON: {error}"))
+                    continue
+                send_json(conn, answer_request(request, cache, server_host, server_port))
+        except MessageTooLongError as error:
+            print(f"[proxy] ! {addr}: {error}")
+            _try_send_error(conn, f"Bad request: {error}")
+        except OSError as error:  # reset by peer, broken pipe, ...
+            print(f"[proxy] ! connection error with {addr}: {error}")
     print(f"[proxy] - connection from {addr} closed  (hits={cache.hits}, misses={cache.misses})")
 
 
+def _try_send_error(conn: socket.socket, message: str) -> None:
+    """Send a last error before closing; the client may already be gone."""
+    try:
+        send_json(conn, make_error(message))
+    except OSError:
+        pass
+
+
 # ======================================================================
-# Accept loop (GIVEN)
+# Accept loop
 # ======================================================================
 def serve(listen_host: str, listen_port: int, server_host: str, server_port: int,
           cache_size: int) -> None:
     cache = ProxyCache(cache_size)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((listen_host, listen_port))
-        srv.listen(16)
+    with open_listening_socket(listen_host, listen_port) as listener:
         print(f"[proxy] {listen_host}:{listen_port} -> {server_host}:{server_port} (cache size={cache_size})")
         try:
             while True:
-                conn, addr = srv.accept()
+                try:
+                    conn, addr = listener.accept()
+                except socket.timeout:
+                    continue  # nobody connected; see open_listening_socket()
                 threading.Thread(target=handle_client,
                                  args=(conn, addr, cache, server_host, server_port),
                                  daemon=True).start()
@@ -179,7 +231,10 @@ def main() -> None:
     ap.add_argument("--server-port", type=int, default=5555)
     ap.add_argument("--cache-size", type=int, default=64)
     args = ap.parse_args()
-    serve(args.listen_host, args.listen_port, args.server_host, args.server_port, args.cache_size)
+    try:
+        serve(args.listen_host, args.listen_port, args.server_host, args.server_port, args.cache_size)
+    except OSError as error:
+        sys.exit(f"Could not listen on {args.listen_host}:{args.listen_port}: {error}")
 
 
 if __name__ == "__main__":

@@ -8,11 +8,9 @@ Run (from the project root):
 or
     python tests/test_smoke.py
 
-The tests FAIL until you complete the TODOs - use them as a checklist, not as
-proof of correctness (they do not cover everything the assignment asks for).
-If you renamed things in client.py, update the imports / calls below.
-Scenario 3 (server shut down, proxy still answers from cache) is not covered
-here - it needs a real shutdown; do it by hand and capture it with Wireshark.
+Given with the skeleton; we added the meta.proxy_cache check at the end.
+Scenario 3 (server shut down, proxy still answers from cache) is covered in
+test_part_a.py; it still has to be captured by hand with Wireshark.
 """
 import json
 import os
@@ -67,8 +65,7 @@ def test_persistent_connection_and_server_cache():
 
 
 def test_boolean_expression():
-    """Needs server TODO 3 + TODO 4. Adjust the assertion if your protocol.md
-    represents booleans differently (and say so in protocol.md)."""
+    """Logical results are returned as JSON true / false (see protocol.md)."""
     _start_system_once()
     with client.Connection(HOST, SERVER_PORT) as c:
         r = c.request(client.build_calc_request("1 < 2 and not (3 > 4)"))
@@ -112,8 +109,7 @@ def test_malformed_json_does_not_kill_the_server():
 # ----------------------------------------------------------------- proxy ----
 def test_proxy_forwards_and_caches():
     """Same request twice through the proxy: both answers must be correct.
-    Extend this with an assertion on YOUR hit marker (meta field / counters)
-    once you have decided how a proxy hit is visible to the client."""
+    The proxy reports what happened in meta.proxy_cache (see protocol.md)."""
     _start_system_once()
     with client.Connection(HOST, PROXY_PORT) as c:
         r1 = c.request(client.build_calc_request("sqrt(16)"))
@@ -122,6 +118,7 @@ def test_proxy_forwards_and_caches():
     assert r1["ok"] and abs(r1["result"] - 4) < 1e-9
     assert r2["ok"] and abs(r2["result"] - 4) < 1e-9
     assert r3["ok"] and abs(r3["result"] - 5) < 1e-9
+    assert [r["meta"]["proxy_cache"] for r in (r1, r2, r3)] == ["miss", "hit", "miss"]
 
 
 if __name__ == "__main__":
