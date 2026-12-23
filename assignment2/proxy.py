@@ -25,10 +25,11 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
-from protocol import (MessageTooLongError, make_error, open_listening_socket,
-                      parse_message, recv_line, send_json)
+from protocol import (MS_PER_SECOND, MessageTooLongError, make_error,
+                      open_listening_socket, parse_message, port_number, recv_line,
+                      send_json)
 
 # Together these are shorter than the client's timeout (30 s), so the client
 # gets a proper error from us before it gives up waiting.
@@ -75,6 +76,7 @@ class ProxyCache:
         self._responses: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
+        """Return the stored response, or None, and count it as a hit or a miss."""
         with self._lock:
             if key not in self._responses:
                 self.misses += 1
@@ -84,6 +86,7 @@ class ProxyCache:
             return self._responses[key]
 
     def put(self, key: str, response: Dict[str, Any]) -> None:
+        """Store a response, evicting the least recently used one if the cache is full."""
         with self._lock:
             self._responses[key] = response
             self._responses.move_to_end(key)
@@ -142,7 +145,7 @@ def answer_request(request: Any, cache: ProxyCache,
         cached_response = cache.get(key)
         if cached_response is not None:
             print(f"[proxy]   HIT    {key}")
-            took_ms = int((time.perf_counter() - started) * 1000)
+            took_ms = int((time.perf_counter() - started) * MS_PER_SECOND)
             return _with_meta(cached_response, from_cache=True, took_ms=took_ms, proxy_cache="hit")
 
     cache_status = "miss" if use_cache else "bypass"
@@ -161,7 +164,7 @@ def answer_request(request: Any, cache: ProxyCache,
     return _with_meta(response, proxy_cache=cache_status)
 
 
-def handle_client(conn: socket.socket, addr, cache: ProxyCache,
+def handle_client(conn: socket.socket, addr: Tuple[str, int], cache: ProxyCache,
                   server_host: str, server_port: int) -> None:
     """
     Serve ONE client until it disconnects: many requests, one response each.
@@ -207,6 +210,7 @@ def _try_send_error(conn: socket.socket, message: str) -> None:
 # ======================================================================
 def serve(listen_host: str, listen_port: int, server_host: str, server_port: int,
           cache_size: int) -> None:
+    """Accept clients until Ctrl+C. Each client is served by its own thread."""
     cache = ProxyCache(cache_size)
     with open_listening_socket(listen_host, listen_port) as listener:
         print(f"[proxy] {listen_host}:{listen_port} -> {server_host}:{server_port} (cache size={cache_size})")
@@ -224,11 +228,12 @@ def serve(listen_host: str, listen_port: int, server_host: str, server_port: int
 
 
 def main() -> None:
+    """Read the command line and start the proxy."""
     ap = argparse.ArgumentParser(description="EX2 caching proxy")
     ap.add_argument("--listen-host", default="127.0.0.1")
-    ap.add_argument("--listen-port", type=int, default=5554)
+    ap.add_argument("--listen-port", type=port_number, default=5554)
     ap.add_argument("--server-host", default="127.0.0.1")
-    ap.add_argument("--server-port", type=int, default=5555)
+    ap.add_argument("--server-port", type=port_number, default=5555)
     ap.add_argument("--cache-size", type=int, default=64)
     args = ap.parse_args()
     try:

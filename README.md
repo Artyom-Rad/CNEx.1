@@ -11,7 +11,7 @@ A network-traffic analysis dashboard built with Streamlit. Load a PCAP/PCAPNG fi
 
 ## What is new in V2
 
-Version 2 continues the same project as V1 (assignment 1). Everything in V1 still works unchanged; V2 adds:
+Version 2 continues the same project as V1 (assignment 1). Everything in V1 still works; V2 adds:
 
 - **Tab 4 - Flows:** every TCP/UDP packet is assigned to a flow, and for a selected flow the dashboard shows its client, server, times and packet count, the basic features of its first 30 packets, and extra features (see [Tab 4 - Flows](#tab-4---flows)).
 - **New columns in the packets table** (`pcap_analyzer.py`): `tcp_flags` (as Wireshark prints them, e.g. `SYN, ACK`), `payload_length` (application bytes) and `flow_id`.
@@ -129,7 +129,14 @@ General traffic analysis, for any capture (our assignment-2 captures as well as 
 
 **How a flow is defined.** A flow is the bidirectional 5-tuple: transport protocol (TCP/UDP) + both (IP, port) endpoints. The two endpoints are sorted before they are used as a key, so packets in both directions belong to the same flow. Packets without ports (ARP, ICMP, ...) do not belong to any flow. Flows are numbered from 1 in the order they first appear in the capture.
 
-**Client and server.** The client is the side that sent a SYN without ACK. If there is no such SYN in the capture (UDP, or a TCP connection that started before the capture began), the client is the sender of the first packet of the flow. The *Client Rule* column shows which rule was used for each flow.
+**Client and server.** The rules are tried in this order, and the first one that fits decides. The *Client Rule* column shows which rule was used for each flow.
+
+| Client Rule | When it is used | Who is the client |
+|---|---|---|
+| `SYN` | A SYN without ACK was captured | The side that sent it |
+| `SYN-ACK` | No such SYN, but a SYN-ACK was captured | The side that received it (the sender is the server) |
+| `Low port` | No SYN at all, and only one side uses a port below 1024 | The other side (the low port is the server) |
+| `First packet` | None of the above | The sender of the first packet |
 
 What the tab shows:
 

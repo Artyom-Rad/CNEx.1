@@ -47,8 +47,12 @@ CLIENT_TO_SERVER = 1                        # direction values used in the featu
 SERVER_TO_CLIENT = -1
 PADDING_DIRECTION = 0                       # direction of a padding row (flow had fewer packets)
 PADDING_VALUE = 0                           # size and IAT of a padding row
+# How the client of a flow was found. The rules are tried in this order.
 CLIENT_RULE_SYN = "SYN"                     # client = side that sent SYN without ACK
-CLIENT_RULE_FIRST_PACKET = "First packet"   # no such SYN in the capture: client = sender of first packet
+CLIENT_RULE_SYN_ACK = "SYN-ACK"             # server = side that sent SYN with ACK
+CLIENT_RULE_LOW_PORT = "Low port"           # server = the only side with a port below 1024
+CLIENT_RULE_FIRST_PACKET = "First packet"   # none of the above: client = sender of the first packet
+FIRST_NON_SYSTEM_PORT = 1024                # ports below this are reserved for well-known services
 FEATURE_DECIMALS = 3                        # rounding of ms values and ratios in the features
 JSON_LINE_SEPARATOR = b"\n"                 # our assignment-2 protocol: one JSON message per line
 # TCP flag bits, in the order Wireshark prints them ("SYN, ACK", "FIN, ACK", "RST, ACK")
@@ -208,7 +212,7 @@ class _FlowTracker:
     def __init__(self) -> None:
         """Start with no flows."""
         self.flow_ids: dict[FlowKey, int] = {}
-        self.flows: list[dict] = []     # index flow_id - 1 -> protocol, first packet, first SYN
+        self.flows: list[dict] = []     # index flow_id - 1 -> protocol, first packet, SYN, SYN-ACK
 
     def assign(self, transport: str, src: str, sport: int, dst: str, dport: int,
                flags: str) -> int:
@@ -220,20 +224,36 @@ class _FlowTracker:
             flow_id = len(self.flows) + 1
             self.flow_ids[flow_key] = flow_id
             self.flows.append(dict(protocol=transport, first_src=(src, sport),
-                                   first_dst=(dst, dport), syn_src=None, syn_dst=None))
+                                   first_dst=(dst, dport), syn_src=None, syn_dst=None,
+                                   syn_ack_src=None, syn_ack_dst=None))
         flow = self.flows[flow_id - 1]
         flag_names = flags.split(", ")
         # The first SYN without ACK is the connection request, so its sender is the client.
         if flow["syn_src"] is None and "SYN" in flag_names and "ACK" not in flag_names:
             flow["syn_src"], flow["syn_dst"] = (src, sport), (dst, dport)
+        # Only a server answers with SYN-ACK. It is used if the SYN itself was not captured.
+        if flow["syn_ack_src"] is None and "SYN" in flag_names and "ACK" in flag_names:
+            flow["syn_ack_src"], flow["syn_ack_dst"] = (src, sport), (dst, dport)
         return flow_id
 
     def client_and_server(self, flow_id: int) -> tuple[Endpoint, Endpoint, str]:
-        """Return (client endpoint, server endpoint, rule used) for one flow."""
+        """Return (client endpoint, server endpoint, rule used) for one flow.
+
+        The rules go from the most to the least certain; the first one that fits decides.
+        """
         flow = self.flows[flow_id - 1]
         if flow["syn_src"] is not None:
             return flow["syn_src"], flow["syn_dst"], CLIENT_RULE_SYN
-        return flow["first_src"], flow["first_dst"], CLIENT_RULE_FIRST_PACKET
+        if flow["syn_ack_src"] is not None:
+            return flow["syn_ack_dst"], flow["syn_ack_src"], CLIENT_RULE_SYN_ACK
+
+        first_src, first_dst = flow["first_src"], flow["first_dst"]
+        src_has_low_port = first_src[1] < FIRST_NON_SYSTEM_PORT
+        dst_has_low_port = first_dst[1] < FIRST_NON_SYSTEM_PORT
+        if src_has_low_port != dst_has_low_port:
+            client, server = (first_dst, first_src) if src_has_low_port else (first_src, first_dst)
+            return client, server, CLIENT_RULE_LOW_PORT
+        return first_src, first_dst, CLIENT_RULE_FIRST_PACKET
 
 
 def _tcp_flags(tcp_layer: TCP) -> str:
