@@ -1,6 +1,7 @@
 """app.py - Network traffic analysis dashboard (Streamlit). Run: python -m streamlit run app.py
 
-Version 2 adds the "Flows" tab (assignment 2, sections 11-13). The other tabs are unchanged.
+Version 2 adds the "Flows" tab (assignment 2, sections 11-13). The other tabs keep all
+their version 1 features.
 """
 import hashlib
 import os
@@ -12,9 +13,10 @@ import plotly.express as px
 import streamlit as st
 
 from ai_engine import ask_ai, build_context
-from pcap_analyzer import (CLIENT_TO_SERVER, FIRST_PACKETS_COUNT, PADDING_DIRECTION,
-                           SERVER_TO_CLIENT, PcapResult, analyze_pcap, features_as_row,
-                           flow_features)
+from pcap_analyzer import (CLIENT_RULE_FIRST_PACKET, CLIENT_RULE_LOW_PORT, CLIENT_RULE_SYN,
+                           CLIENT_RULE_SYN_ACK, CLIENT_TO_SERVER, FIRST_NON_SYSTEM_PORT,
+                           FIRST_PACKETS_COUNT, PADDING_DIRECTION, SERVER_TO_CLIENT, PcapResult,
+                           analyze_pcap, features_as_row, flow_features)
 
 MAX_WARNINGS_SHOWN = 10        # more warnings than this are summarized in one line
 BODY_DISPLAY_CHARS = 4000      # max characters of a request/response body shown on screen
@@ -110,17 +112,21 @@ def clock_time(timestamp_text: str) -> str:
 
 
 def flows_overview(flows: pd.DataFrame) -> pd.DataFrame:
-    """Return a narrower flows table that fits the page: endpoints as IP:port and clock times only."""
+    """Return a narrower flows table that fits the page: endpoints as IP:port and clock times only.
+
+    Duration and Client Rule come before the frame numbers and the times, so that they are
+    visible without scrolling sideways in a narrow window.
+    """
     return pd.DataFrame({
         "Flow": flows["Flow"], "Protocol": flows["Protocol"],
         "Client": [endpoint_text(address, port)
                    for address, port in zip(flows["Client IP"], flows["Client Port"])],
         "Server": [endpoint_text(address, port)
                    for address, port in zip(flows["Server IP"], flows["Server Port"])],
+        "Client Rule": flows["Client Rule"], "Duration (s)": flows["Duration (s)"],
         "Packets": flows["Packets"], "Bytes": flows["Bytes"],
         "First Frame": flows["First Frame"], "Last Frame": flows["Last Frame"],
         "Start": flows["Start Time"].map(clock_time), "End": flows["End Time"].map(clock_time),
-        "Duration (s)": flows["Duration (s)"], "Client Rule": flows["Client Rule"],
     })
 
 
@@ -195,8 +201,9 @@ with tab_overview:
     packets_col, duration_col, start_col, end_col = st.columns(4)
     packets_col.metric("Total packets", f"{summary['total_packets']:,}")
     duration_col.metric("Duration (seconds)", summary["duration_sec"])
-    start_col.metric("Start time", summary["start_time"])
-    end_col.metric("End time", summary["end_time"])
+    # Text and not st.metric: a metric cuts a full timestamp with "..." in a narrow window.
+    start_col.markdown(f"Start time  \n**{summary['start_time']}**")
+    end_col.markdown(f"End time  \n**{summary['end_time']}**")
 
     left, right = st.columns(2)
     with left:
@@ -315,10 +322,14 @@ with tab_flows:
     else:
         st.caption(
             "A flow is identified by its 5-tuple without direction: protocol + both (IP, port) "
-            "endpoints. Packets in both directions belong to the same flow. The client is the side "
-            "that sent a SYN without ACK; if the capture has no such SYN (UDP, or the connection "
-            "started before the capture), the client is the sender of the first packet. "
-            "The 'Client Rule' column shows which rule was used.")
+            "endpoints. Packets in both directions belong to the same flow.")
+        st.caption(
+            "Who is the client? The first rule that fits decides, and the 'Client Rule' column shows "
+            f"which one it was. {CLIENT_RULE_SYN}: the client sent a SYN without ACK. "
+            f"{CLIENT_RULE_SYN_ACK}: no such SYN in the capture, so the side that sent SYN-ACK is the "
+            f"server. {CLIENT_RULE_LOW_PORT}: only one side uses a port below {FIRST_NON_SYSTEM_PORT}, "
+            f"and it is the server. {CLIENT_RULE_FIRST_PACKET}: otherwise the client is the sender of "
+            "the first packet.")
         st.subheader(f"Flows ({len(flows)})")
         st.dataframe(flows_overview(flows), width="stretch", hide_index=True)
         st.caption("Start and End are UTC clock times; the full date is shown in Flow details.")

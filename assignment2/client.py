@@ -42,14 +42,17 @@ PRESET_EXPRESSIONS = [
 # Request builders and printing (from the skeleton)
 # ======================================================================
 def build_calc_request(expr: str, use_cache: bool = True) -> Dict[str, Any]:
+    """Return a request that asks to evaluate one expression."""
     return {"mode": "calc", "data": {"expr": expr}, "options": {"cache": use_cache}}
 
 
 def build_gpt_request(prompt: str, use_cache: bool = True) -> Dict[str, Any]:
+    """Return a request that sends one prompt to the GPT component."""
     return {"mode": "gpt", "data": {"prompt": prompt}, "options": {"cache": use_cache}}
 
 
 def print_response(resp: Optional[Dict[str, Any]]) -> None:
+    """Print a response as indented JSON. None means that no response arrived."""
     if resp is None:
         print("!! no response - the connection is closed")
         return
@@ -204,6 +207,7 @@ def interactive_loop(conn: Connection) -> None:
 # Entry point
 # ======================================================================
 def main() -> None:
+    """Read the command line and run one request (--mode) or the interactive menu."""
     ap = argparse.ArgumentParser(description="EX2 client (calc / gpt over JSON TCP)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5555, help="server or proxy port")

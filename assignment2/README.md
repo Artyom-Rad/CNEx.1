@@ -15,7 +15,7 @@ own JSON protocol. The protocol is specified in [protocol.md](protocol.md).
 | `tests/test_smoke.py` | Smoke tests from the skeleton |
 | `tests/test_part_a.py` | Our tests: edge cases, hostile clients, server shut down |
 | `captures/` | Wireshark captures of the three scenarios (server only, through the proxy, server down) |
-| `requirements.txt` | Optional packages |
+| `requirements.txt` | pytest, needed only for the tests |
 | `.example.env` | Example of an API-key variable. Not used: GPT answers come from the stub |
 
 ## Installation
@@ -71,9 +71,9 @@ python -m pytest tests/
 
 | File | From the skeleton | Completed or changed by us |
 |---|---|---|
-| `server.py` | LRU cache, arithmetic evaluator, GPT stub, command line | comparisons and `and/or/not`, boolean results, protection against huge powers, request validation, persistent connection, error handling |
+| `server.py` | LRU cache, arithmetic evaluator, GPT stub, `handle_request` with basic validation, `serve`, command line | completed: comparisons and `and/or/not`, boolean results, protection against huge powers, persistent connection, error handling. Extended: `handle_request` (stricter validation, cache key without `options`), `serve` (Ctrl+C on Windows) |
 | `client.py` | request builders, presets, menu text, command line | `Connection.request` / `close`, interactive menu |
 | `proxy.py` | command line, thread per client, overall structure | cache key, LRU cache, forwarding, hit / miss / server-down logic |
-| `protocol.py` | `send_json` | everything else |
+| `protocol.py` (new file) | `send_json` and `make_error`, moved here from `server.py` | everything else |
 | `protocol.md` | - | everything |
 | `tests/` | `test_smoke.py` | `meta.proxy_cache` check, `test_part_a.py` |

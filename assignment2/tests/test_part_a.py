@@ -47,6 +47,7 @@ def test_logical_expressions_return_real_booleans(expr, expected):
 
 @pytest.mark.parametrize("expr, expected", [
     ("1+2*3", 7), (" 2 + 2 ", 4), ("sqrt(16) + 2**10 % 7", 6), ("-5 + 3", -2), ("2**-1", 0.5),
+    ("1**20000", 1), ("(-1)**20001", -1),  # a huge exponent, but the result does not grow
 ])
 def test_arithmetic_returns_float(expr, expected):
     result = calc(expr)["result"]

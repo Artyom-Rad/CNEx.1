@@ -64,6 +64,18 @@ Any number other than 0 counts as true. `and` / `or` / `not` always return a
 boolean, so `1 and 2` is `true` (Python itself would return `2`). A boolean used
 in arithmetic counts as 1 or 0, so `(1 < 2) + 1` is `2.0`.
 
+`max` and `min` return one of their arguments as it is. If the argument they
+choose is a boolean, the result is `true` / `false` and not a number:
+`max(1 < 2, 3 < 2)` is `true`.
+
+**Limit on powers.** Before computing `a ** b` with whole numbers and `b > 0`,
+the server estimates the size of the result as (bits of `a`) x `b`. An estimate
+of more than 10,000 bits is rejected with `Bad expression: power result is too
+large`, so `9**9**9` cannot keep the server busy. The estimate looks at the power
+alone and is an upper bound, so `2**9000 % 7` is rejected too, although its final
+result is small. Powers of `0`, `1` and `-1` never grow and have no limit:
+`1**20000` is `1.0` and `(-1)**20001` is `-1.0`.
+
 ## 4. Success response
 
 ```json

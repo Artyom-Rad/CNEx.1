@@ -1,6 +1,9 @@
 # protocol.py
 """
-EX2 - code shared by server.py, client.py and proxy.py (written by us).
+EX2 - code shared by server.py, client.py and proxy.py.
+
+A new file that was not in the skeleton, except for send_json and make_error:
+they come from the skeleton (server.py) and were moved here.
 
 The three programs must agree on exactly the same wire format, so the rules
 live in one place instead of being copied three times:
@@ -9,9 +12,11 @@ live in one place instead of being copied three times:
     parse_message           bytes of one line -> Python object
     make_error              the one and only shape of an error response
     open_listening_socket   listening socket used by the server and the proxy
+    port_number             command-line port argument of the server and the proxy
 
 The human-readable specification is in protocol.md.
 """
+import argparse
 import json
 import os
 import socket
@@ -20,6 +25,9 @@ from typing import Any, Dict, Optional, Tuple
 RECV_CHUNK_BYTES = 4096
 MAX_MESSAGE_BYTES = 1024 * 1024  # a peer that never sends "\n" must not fill our memory
 ACCEPT_TIMEOUT_SECONDS = 1.0
+LISTEN_BACKLOG = 16              # connections the OS keeps waiting until accept()
+MAX_PORT = 65535
+MS_PER_SECOND = 1000
 
 
 class MessageTooLongError(ValueError):
@@ -85,6 +93,13 @@ def make_error(message: str) -> Dict[str, Any]:
     return {"ok": False, "error": message}
 
 
+def port_number(text: str) -> int:
+    """argparse type for a port: a short usage error instead of a traceback later."""
+    if not text.isdecimal() or int(text) > MAX_PORT:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port number (0-{MAX_PORT})")
+    return int(text)
+
+
 def open_listening_socket(host: str, port: int) -> socket.socket:
     """Return a TCP socket that is bound to host:port and listening."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -94,7 +109,7 @@ def open_listening_socket(host: str, port: int) -> socket.socket:
         if os.name != "nt":
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host, port))
-        listener.listen(16)
+        listener.listen(LISTEN_BACKLOG)
         # On Windows a blocking accept() can ignore Ctrl+C. Waking up once a
         # second lets Python notice it, which scenario 3 depends on.
         listener.settimeout(ACCEPT_TIMEOUT_SECONDS)

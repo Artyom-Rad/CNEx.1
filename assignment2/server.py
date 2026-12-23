@@ -9,13 +9,14 @@ Each client gets its own thread and may send many requests over one
 connection. Two request types are supported: mode="calc" and mode="gpt".
 The message format is specified in protocol.md.
 
-From the skeleton : LRUCache, arithmetic evaluation, call_gpt stub, command line.
+From the skeleton : LRUCache, arithmetic evaluation, call_gpt stub, handle_request
+                    with basic validation, serve, command line. Also send_json
+                    and make_error, which are now in protocol.py.
 Completed by us   : comparisons and and/or/not, boolean results, limits on
-                    expensive expressions, handle_client (persistent connection
-                    and error handling).
-Changed by us     : handle_request (stricter validation, cache key without
-                    `options`), serve (Ctrl+C on Windows), framing moved to
-                    protocol.py.
+                    expensive expressions, recv_line (in protocol.py),
+                    handle_client (persistent connection and error handling).
+Extended by us    : handle_request (stricter validation, cache key without
+                    `options`), serve (Ctrl+C on Windows).
 """
 import argparse
 import ast
@@ -27,10 +28,11 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
-from protocol import (MessageTooLongError, make_error, open_listening_socket,
-                      parse_message, recv_line, send_json)
+from protocol import (MS_PER_SECOND, MessageTooLongError, make_error,
+                      open_listening_socket, parse_message, port_number, recv_line,
+                      send_json)
 
 MAX_EXPRESSION_LENGTH = 1000
 MAX_POWER_RESULT_BITS = 10_000
@@ -54,6 +56,7 @@ class LRUCache:
         self._lock = threading.Lock()  # several client threads share one cache
 
     def get(self, key: str) -> Optional[Any]:
+        """Return the stored value, or None if the key is not in the cache."""
         with self._lock:
             if key not in self._d:
                 return None
@@ -61,6 +64,7 @@ class LRUCache:
             return self._d[key]
 
     def set(self, key: str, value: Any) -> None:
+        """Store a value, evicting the least recently used one if the cache is full."""
         with self._lock:
             self._d[key] = value
             self._d.move_to_end(key)
@@ -84,8 +88,10 @@ def _safe_power(base: Any, exponent: Any) -> Any:
 
     Python integers have no size limit, so 9**9**9 would keep the CPU busy for
     a very long time. The size of the result is estimated BEFORE computing it.
+    Powers of 0, 1 and -1 never grow, so they are not limited.
     """
-    if isinstance(base, int) and isinstance(exponent, int) and exponent > 0:
+    can_grow = base not in (0, 1, -1)
+    if can_grow and isinstance(base, int) and isinstance(exponent, int) and exponent > 0:
         estimated_bits = base.bit_length() * exponent
         if estimated_bits > MAX_POWER_RESULT_BITS:
             raise ValueError("power result is too large")
@@ -225,7 +231,7 @@ def call_gpt(prompt: str) -> str:
 # ======================================================================
 def _build_success(result: Any, from_cache: bool, started: float) -> Dict[str, Any]:
     """Build a success response. `started` is the time.perf_counter() at arrival."""
-    took_ms = int((time.perf_counter() - started) * 1000)
+    took_ms = int((time.perf_counter() - started) * MS_PER_SECOND)
     return {"ok": True, "result": result, "meta": {"from_cache": from_cache, "took_ms": took_ms}}
 
 
@@ -295,7 +301,7 @@ def _answer_line(line: bytes, cache: LRUCache) -> Dict[str, Any]:
         return make_error("Internal server error")
 
 
-def handle_client(conn: socket.socket, addr, cache: LRUCache) -> None:
+def handle_client(conn: socket.socket, addr: Tuple[str, int], cache: LRUCache) -> None:
     """
     Serve ONE client until it disconnects: many requests, one response each.
 
@@ -337,6 +343,7 @@ def _try_send_error(conn: socket.socket, message: str) -> None:
 # Accept loop
 # ======================================================================
 def serve(host: str, port: int, cache_size: int) -> None:
+    """Accept clients until Ctrl+C. Each client is served by its own thread."""
     cache = LRUCache(cache_size)
     with open_listening_socket(host, port) as listener:
         print(f"[server] listening on {host}:{port} (cache size={cache_size})")
@@ -352,9 +359,10 @@ def serve(host: str, port: int, cache_size: int) -> None:
 
 
 def main() -> None:
+    """Read the command line and start the server."""
     ap = argparse.ArgumentParser(description="EX2 JSON-over-TCP server (calc / gpt)")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5555)
+    ap.add_argument("--port", type=port_number, default=5555)
     ap.add_argument("--cache-size", type=int, default=128)
     args = ap.parse_args()
     try:
