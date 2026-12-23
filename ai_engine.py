@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import os
-import pandas as pd
 import time
 
-FALLBACK_MODEL = "gemini-3.5-flash-lite"
+import pandas as pd
+from google import genai
+from google.genai import types
 
 try:
     from dotenv import load_dotenv
@@ -19,9 +20,21 @@ try:
 except ImportError:
     pass
 
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
-MAX_TX_ROWS = 400
-MAX_DETAIL_CHARS = 6000
+MAX_TX_ROWS = 400            # transactions table rows sent to the AI (aggregates cover all rows)
+MAX_DETAIL_CHARS = 6000      # max characters of the selected transaction sent to the AI
+SLOWEST_COUNT = 5            # how many slowest requests are listed in the aggregates
+FASTEST_COUNT = 1            # how many fastest requests are listed in the aggregates
+JSON_INDENT = 1
+
+# AI call settings
+MAX_AI_ATTEMPTS = 3          # tries per model for temporary errors, before moving on
+MAX_OUTPUT_TOKENS = 4096     # on 2.5+ models, "thinking" tokens count toward this limit, so it is high
+AI_TEMPERATURE = 0           # 0 = most repeatable answers
+BACKOFF_BASE_SEC = 2         # wait BACKOFF_BASE_SEC ** attempt seconds between tries: 1s, 2s, 4s
+TRANSIENT_STATUS_CODES = (429, 500, 503)   # rate limit / server error: worth retrying
+TRANSIENT_ERROR_MARKERS = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
 
 SYSTEM_PROMPT = """You are a network-traffic analysis assistant.
 You receive ONLY structured data extracted from a PCAP file: a summary, precomputed
@@ -37,99 +50,99 @@ Rules:
 5. Answer in the same language as the user's question. Be concise."""
 
 
-def _aggregates(tx: pd.DataFrame) -> dict:
-    if tx.empty:
+def _aggregates(transactions: pd.DataFrame) -> dict:
+    """Compute counts and slowest/fastest requests over ALL transactions.
+
+    These are calculated here, not by the AI, so counting and min/max answers stay exact
+    even when the table sent to the AI is cut to MAX_TX_ROWS rows.
+    """
+    if transactions.empty:
         return {"note": "no HTTP transactions found"}
-    agg = {
-        "requests_per_host": tx["Host"].fillna("(no Host header)").value_counts().to_dict(),
-        "requests_per_method": tx["Method"].value_counts().to_dict(),
-        "status_code_counts": tx["Status"].dropna().astype(int).value_counts().to_dict(),
-        "unanswered_requests": int(tx["Status"].isna().sum()),
+    aggregates = {
+        "requests_per_host": transactions["Host"].fillna("(no Host header)").value_counts().to_dict(),
+        "requests_per_method": transactions["Method"].value_counts().to_dict(),
+        "status_code_counts": transactions["Status"].dropna().astype(int).value_counts().to_dict(),
+        "unanswered_requests": int(transactions["Status"].isna().sum()),
     }
-    timed = tx.dropna(subset=["Response Time (ms)"])
-    if not timed.empty:
-        cols = ["ID", "Method", "Host", "URI", "Status", "Response Time (ms)",
-                "Request Frame", "Response Frame"]
-        agg["slowest_5"] = timed.nlargest(5, "Response Time (ms)")[cols].to_dict("records")
-        agg["fastest_1"] = timed.nsmallest(1, "Response Time (ms)")[cols].to_dict("records")
-    return agg
+    timed_rows = transactions.dropna(subset=["Response Time (ms)"])
+    if not timed_rows.empty:
+        detail_columns = ["ID", "Method", "Host", "URI", "Status", "Response Time (ms)",
+                          "Request Frame", "Response Frame"]
+        aggregates["slowest_5"] = timed_rows.nlargest(
+            SLOWEST_COUNT, "Response Time (ms)")[detail_columns].to_dict("records")
+        aggregates["fastest_1"] = timed_rows.nsmallest(
+            FASTEST_COUNT, "Response Time (ms)")[detail_columns].to_dict("records")
+    return aggregates
 
 
-def build_context(summary: dict, tx: pd.DataFrame, selected: dict | None = None,
+def build_context(summary: dict, transactions: pd.DataFrame, selected: dict | None = None,
                   selected_id: int | None = None) -> str:
-    clean = {k: v for k, v in summary.items() if k not in ("start_epoch", "end_epoch")}
+    """Build the text the AI receives: capture summary, aggregates, transactions table and,
+    optionally, the details of the transaction selected in the UI (selected / selected_id).
+
+    Returns one string; the raw PCAP file is never part of it.
+    """
+    summary_for_ai = {key: value for key, value in summary.items()
+                      if key not in ("start_epoch", "end_epoch")}   # raw epoch floats add nothing
     parts = [
-        "## CAPTURE SUMMARY\n" + json.dumps(clean, ensure_ascii=False, default=str, indent=1),
+        "## CAPTURE SUMMARY\n" + json.dumps(summary_for_ai, ensure_ascii=False, default=str, indent=JSON_INDENT),
         "## PRECOMPUTED AGGREGATES (computed over ALL transactions)\n"
-        + json.dumps(_aggregates(tx), ensure_ascii=False, default=str, indent=1),
+        + json.dumps(_aggregates(transactions), ensure_ascii=False, default=str, indent=JSON_INDENT),
     ]
-    shown = tx.head(MAX_TX_ROWS)
-    note = "" if len(tx) <= MAX_TX_ROWS else f" (first {MAX_TX_ROWS} of {len(tx)} rows)"
-    parts.append(f"## HTTP TRANSACTIONS TABLE{note}\n" + shown.to_csv(index=False))
+    shown_rows = transactions.head(MAX_TX_ROWS)
+    truncation_note = "" if len(transactions) <= MAX_TX_ROWS \
+        else f" (first {MAX_TX_ROWS} of {len(transactions)} rows)"
+    parts.append(f"## HTTP TRANSACTIONS TABLE{truncation_note}\n" + shown_rows.to_csv(index=False))
     if selected:
-        txt = json.dumps({"transaction_id": selected_id, **selected}, ensure_ascii=False, indent=1)
-        parts.append("## SELECTED TRANSACTION DETAILS\n" + txt[:MAX_DETAIL_CHARS])
+        selected_json = json.dumps({"transaction_id": selected_id, **selected},
+                                   ensure_ascii=False, indent=JSON_INDENT)
+        parts.append("## SELECTED TRANSACTION DETAILS\n" + selected_json[:MAX_DETAIL_CHARS])
     return "\n\n".join(parts)
 
 
-def _is_transient(e: Exception) -> bool:
-    code = getattr(e, "code", None)
-    text = str(e)
-    return code in (429, 500, 503) or any(
-        s in text for s in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+def _is_transient(error: Exception) -> bool:
+    """Return True for temporary errors (rate limit, overload) that may succeed on a retry."""
+    code = getattr(error, "code", None)
+    text = str(error)
+    return code in TRANSIENT_STATUS_CODES or any(marker in text for marker in TRANSIENT_ERROR_MARKERS)
 
 
 def ask_ai(question: str, context: str) -> str:
+    """Ask Gemini a question about the capture and return the answer as text.
+
+    context is the string made by build_context(). Temporary errors are retried with a
+    growing wait, and FALLBACK_MODEL is used if MODEL keeps failing. Never raises: every
+    problem (missing API key, blocked answer, service error) comes back as a message
+    starting with a warning sign.
+    """
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not api_key:
         return "⚠️ The GEMINI_API_KEY environment variable is not set. See the README for instructions."
     try:
-        from google import genai
-        from google.genai import types
-
         client = genai.Client(api_key=api_key)
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT, temperature=0, max_output_tokens=4096)
+            system_instruction=SYSTEM_PROMPT, temperature=AI_TEMPERATURE,
+            max_output_tokens=MAX_OUTPUT_TOKENS)
         contents = f"{context}\n\n## QUESTION\n{question}"
 
         last_error = None
-        for model in dict.fromkeys([MODEL, FALLBACK_MODEL]):   # main model first, then fallback
-            for attempt in range(3):
+        models = list(dict.fromkeys([MODEL, FALLBACK_MODEL]))   # main model first, then fallback
+        for model_index, model in enumerate(models):
+            for attempt in range(MAX_AI_ATTEMPTS):
                 try:
-                    resp = client.models.generate_content(
+                    response = client.models.generate_content(
                         model=model, contents=contents, config=config)
-                    if resp.text:
-                        return resp.text
+                    if response.text:
+                        return response.text
                     return "⚠️ The AI returned no answer (it may have been blocked by safety filters). Try rephrasing."
-                except Exception as e:
-                    if not _is_transient(e):
+                except Exception as attempt_error:
+                    if not _is_transient(attempt_error):
                         raise
-                    last_error = e
-                    time.sleep(2 ** attempt)                   # wait 1s, 2s, 4s
+                    last_error = attempt_error
+                    is_final_try = model_index == len(models) - 1 and attempt == MAX_AI_ATTEMPTS - 1
+                    if not is_final_try:                              # nothing left to retry: do not wait
+                        time.sleep(BACKOFF_BASE_SEC ** attempt)
         return ("⚠️ The AI service is busy right now. Please try again in a minute. "
                 f"({last_error})")
-    except Exception as e:
-        return f"⚠️ Error calling the AI: {e}"
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        return "⚠️ The GEMINI_API_KEY environment variable is not set. See the README for instructions."
-    try:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=api_key)
-        resp = client.models.generate_content(
-            model=MODEL,
-            contents=f"{context}\n\n## QUESTION\n{question}",
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0,
-                # On 2.5 models, "thinking" tokens count toward the limit, so it is set higher
-                max_output_tokens=4096,
-            ),
-        )
-        if resp.text:
-            return resp.text
-        return "⚠️ The AI returned no answer (it may have been blocked by safety filters). Try rephrasing."
-    except Exception as e:
-        return f"⚠️ Error calling the AI: {e}"
+    except Exception as error:
+        return f"⚠️ Error calling the AI: {error}"
