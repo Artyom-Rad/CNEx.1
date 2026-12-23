@@ -117,3 +117,25 @@ def open_listening_socket(host: str, port: int) -> socket.socket:
         listener.close()
         raise
     return listener
+
+
+DRAIN_TIMEOUT_SECONDS = 2.0
+MAX_DRAIN_BYTES = 64 * 1024 * 1024  # a peer that never stops must not hold us forever
+
+
+def drain_input(sock: socket.socket) -> None:
+    """
+    Read and throw away what the peer is still sending, before closing `sock`.
+
+    Closing a socket that has unread data sends RST, and the RST can delete our
+    last answer before the peer reads it. So we first send FIN and then read
+    until the peer closes. A silent peer raises a timeout, which is an OSError.
+    """
+    sock.shutdown(socket.SHUT_WR)
+    sock.settimeout(DRAIN_TIMEOUT_SECONDS)
+    drained_bytes = 0
+    while drained_bytes < MAX_DRAIN_BYTES:
+        chunk = sock.recv(RECV_CHUNK_BYTES)
+        if not chunk:  # b"" means the peer sent FIN
+            break
+        drained_bytes += len(chunk)

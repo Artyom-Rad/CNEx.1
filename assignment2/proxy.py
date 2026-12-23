@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from protocol import (MS_PER_SECOND, MessageTooLongError, make_error,
+from protocol import (MS_PER_SECOND, MessageTooLongError, drain_input, make_error,
                       open_listening_socket, parse_message, port_number, recv_line,
                       send_json)
 
@@ -201,6 +201,7 @@ def _try_send_error(conn: socket.socket, message: str) -> None:
     """Send a last error before closing; the client may already be gone."""
     try:
         send_json(conn, make_error(message))
+        drain_input(conn)
     except OSError:
         pass
 
